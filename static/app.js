@@ -158,11 +158,28 @@ function hostChips(hosts) {
   ).join('');
 }
 
+function splitUpstreams(u) {
+  return String(u || '').trim().split(/\s+/).filter(Boolean);
+}
+
+function normalizeUpstreamTarget(t, scheme) {
+  if (!t) return '';
+  if (t.includes(':') || t.startsWith('[')) return t;
+  return t + (scheme === 'https' ? ':443' : ':80');
+}
+
+function matchedUpstreams(e) {
+  const targets = splitUpstreams(e.upstream).map(t => normalizeUpstreamTarget(t, e.scheme));
+  return targets.map(t => S.upstreams.find(u => u.address === t)).filter(Boolean);
+}
+
 function healthOf(e) {
-  const up = S.upstreams.find(u => u.address === e.upstream);
-  if (!up) return { cls: 'idle', text: '无数据' };
-  if (up.fails > 0) return { cls: 'bad', text: `${up.num_requests} 活跃 · ${up.fails} 失败` };
-  return { cls: 'ok', text: `${up.num_requests} 活跃` };
+  const ups = matchedUpstreams(e);
+  if (!ups.length) return { cls: 'idle', text: '无数据' };
+  const reqs = ups.reduce((sum, u) => sum + (u.num_requests || 0), 0);
+  const fails = ups.reduce((sum, u) => sum + (u.fails || 0), 0);
+  if (fails > 0) return { cls: 'bad', text: `${reqs} 活跃 · ${fails} 失败` };
+  return { cls: 'ok', text: `${reqs} 活跃` };
 }
 
 function lastApplyText() {
@@ -349,11 +366,8 @@ function alertHtml() {
 function dashboardHtml() {
   const total = S.entries.length;
   const enabled = S.entries.filter(e => e.enabled).length;
-  const upstreams = new Set(S.entries.map(e => e.upstream)).size;
-  const failing = S.entries.filter(e => {
-    const up = S.upstreams.find(u => u.address === e.upstream);
-    return up && up.fails > 0;
-  }).length;
+  const upstreams = new Set(S.entries.flatMap(e => splitUpstreams(e.upstream))).size;
+  const failing = S.entries.filter(e => matchedUpstreams(e).some(u => u.fails > 0)).length;
 
   return `
     <h1 class="page-title">概览</h1>
@@ -440,6 +454,7 @@ function hostsRows() {
         <div class="src-name">
           <span class="src-label" title="${esc(e.name)}">${esc(e.name)}</span>
           ${group ? `<span class="badge group" title="分组：${esc(group)}">${esc(group)}</span>` : ''}
+          ${e.lb_policy ? `<span class="badge" title="负载均衡：${esc(e.lb_policy)}">${esc(e.lb_policy)}</span>` : ''}
           ${e.system ? '<span class="badge">系统</span>' : ''}
         </div>
         <div class="chips">${hostChips(e.hosts)}</div>
@@ -676,10 +691,29 @@ function openEditor(id) {
   const presetGroup = (S.groupFilter !== '__all' && S.groupFilter !== '__none') ? S.groupFilter : '';
   draft = existing ? JSON.parse(JSON.stringify(existing)) : {
     id: '', name: '', group: presetGroup, hosts: [], scheme: 'http', upstream: '',
-    skip_verify: false, read_timeout: '', write_timeout: '', extra: '', enabled: true
+    skip_verify: false, dial_timeout: '', read_timeout: '', write_timeout: '',
+    lb_policy: '', lb_try_duration: '', lb_try_interval: '', fail_duration: '', max_fails: 0,
+    extra: '', enabled: true
   };
   activeTab = 'details';
   renderModal();
+}
+
+function lbPolicyOptionsHtml(cur) {
+  const opts = [
+    ['', '默认 (不指定)'],
+    ['first', 'first (优先主节点)'],
+    ['round_robin', 'round_robin (轮询)'],
+    ['least_conn', 'least_conn (最少连接)'],
+    ['random', 'random (随机)']
+  ];
+  const val = (cur || '').trim();
+  if (val && !opts.some(([k]) => k === val)) {
+    opts.push([val, val]);
+  }
+  return opts.map(([k, label]) =>
+    `<option value="${esc(k)}" ${val === k ? 'selected' : ''}>${esc(label)}</option>`
+  ).join('');
 }
 
 function renderModal() {
@@ -739,14 +773,30 @@ function renderModal() {
             </div>
             <div>
               <label>上游地址</label>
-              <input type="text" id="f-upstream" value="${esc(draft.upstream)}" placeholder="192.0.2.30:13001">
+              <input type="text" id="f-upstream" value="${esc(draft.upstream)}" placeholder="192.0.2.30:13001 或多个空格分隔">
             </div>
           </div>
+          <div class="hint" style="margin:-8px 0 14px">支持多个上游用空格分隔（如 10.100.0.108:3003 10.93.9.213:3003），HTTPS 协议会自动为每个目标加上 https://。</div>
           <div class="field"><label class="check"><input type="checkbox" id="f-skip" ${draft.skip_verify ? 'checked' : ''}> 跳过上游 TLS 证书校验</label></div>
           <div class="field row">
-            <div><label>读超时</label><input type="text" id="f-read" value="${esc(draft.read_timeout)}" placeholder="例如 3600s"></div>
-            <div><label>写超时</label><input type="text" id="f-write" value="${esc(draft.write_timeout)}" placeholder="例如 3600s"></div>
+            <div><label>连接超时 (dial_timeout)</label><input type="text" id="f-dial" value="${esc(draft.dial_timeout || '')}" placeholder="例如 2s"></div>
+            <div><label>读超时 (read_timeout)</label><input type="text" id="f-read" value="${esc(draft.read_timeout || '')}" placeholder="例如 3600s"></div>
+            <div><label>写超时 (write_timeout)</label><input type="text" id="f-write" value="${esc(draft.write_timeout || '')}" placeholder="例如 3600s"></div>
           </div>
+          <div class="section-label">负载均衡与故障转移</div>
+          <div class="field row">
+            <div>
+              <label>负载策略 (lb_policy)</label>
+              <select id="f-lb-policy">${lbPolicyOptionsHtml(draft.lb_policy)}</select>
+            </div>
+            <div><label>熔断时长 (fail_duration)</label><input type="text" id="f-fail-duration" value="${esc(draft.fail_duration || '')}" placeholder="例如 10s"></div>
+            <div><label>最大失败次数 (max_fails)</label><input type="number" min="0" step="1" id="f-max-fails" value="${draft.max_fails ? esc(draft.max_fails) : ''}" placeholder="例如 1"></div>
+          </div>
+          <div class="field row">
+            <div><label>重试总时长 (lb_try_duration)</label><input type="text" id="f-lb-try-duration" value="${esc(draft.lb_try_duration || '')}" placeholder="例如 4s"></div>
+            <div><label>重试间隔 (lb_try_interval)</label><input type="text" id="f-lb-try-interval" value="${esc(draft.lb_try_interval || '')}" placeholder="例如 250ms"></div>
+          </div>
+          <div class="hint" style="margin:-6px 0 14px">主备容灾推荐：lb_policy 选 first，配合 fail_duration (10s)、max_fails (1)、lb_try_duration (4s)、lb_try_interval (250ms) 与 dial_timeout (2s)。</div>
         </div>
 
         <div id="pane-advanced" style="display:${activeTab === 'advanced' ? 'block' : 'none'}">
@@ -827,10 +877,18 @@ function collectDraft() {
     .split(/[\n,]/).map(s => s.trim()).filter(Boolean);
   draft.enabled = document.getElementById('f-enabled').checked;
   draft.scheme = document.getElementById('f-scheme').value;
-  draft.upstream = document.getElementById('f-upstream').value.trim();
+  draft.upstream = document.getElementById('f-upstream').value.trim().replace(/\s+/g, ' ');
   draft.skip_verify = document.getElementById('f-skip').checked;
+  draft.dial_timeout = document.getElementById('f-dial').value.trim();
   draft.read_timeout = document.getElementById('f-read').value.trim();
   draft.write_timeout = document.getElementById('f-write').value.trim();
+  draft.lb_policy = document.getElementById('f-lb-policy').value.trim();
+  draft.fail_duration = document.getElementById('f-fail-duration').value.trim();
+  const maxFailsRaw = document.getElementById('f-max-fails').value.trim();
+  const maxFailsNum = maxFailsRaw === '' ? 0 : parseInt(maxFailsRaw, 10);
+  draft.max_fails = Number.isFinite(maxFailsNum) && maxFailsNum > 0 ? maxFailsNum : 0;
+  draft.lb_try_duration = document.getElementById('f-lb-try-duration').value.trim();
+  draft.lb_try_interval = document.getElementById('f-lb-try-interval').value.trim();
   draft.extra = document.getElementById('f-extra').value;
 }
 

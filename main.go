@@ -30,18 +30,24 @@ import (
 var staticFS embed.FS
 
 type Entry struct {
-	ID           string   `json:"id"`
-	Name         string   `json:"name"`
-	Group        string   `json:"group"`
-	Hosts        []string `json:"hosts"`
-	Scheme       string   `json:"scheme"`
-	Upstream     string   `json:"upstream"`
-	SkipVerify   bool     `json:"skip_verify"`
-	ReadTimeout  string   `json:"read_timeout"`
-	WriteTimeout string   `json:"write_timeout"`
-	Extra        string   `json:"extra"`
-	Enabled      bool     `json:"enabled"`
-	System       bool     `json:"system"`
+	ID            string   `json:"id"`
+	Name          string   `json:"name"`
+	Group         string   `json:"group"`
+	Hosts         []string `json:"hosts"`
+	Scheme        string   `json:"scheme"`
+	Upstream      string   `json:"upstream"`
+	SkipVerify    bool     `json:"skip_verify"`
+	DialTimeout   string   `json:"dial_timeout,omitempty"`
+	ReadTimeout   string   `json:"read_timeout"`
+	WriteTimeout  string   `json:"write_timeout"`
+	LBPolicy      string   `json:"lb_policy,omitempty"`
+	LBTryDuration string   `json:"lb_try_duration,omitempty"`
+	LBTryInterval string   `json:"lb_try_interval,omitempty"`
+	FailDuration  string   `json:"fail_duration,omitempty"`
+	MaxFails      int      `json:"max_fails,omitempty"`
+	Extra         string   `json:"extra"`
+	Enabled       bool     `json:"enabled"`
+	System        bool     `json:"system"`
 }
 
 type ApplyResult struct {
@@ -266,6 +272,64 @@ func indentBlock(s string, n int) string {
 	return strings.Join(lines, "\n")
 }
 
+func leadingWhitespace(s string) string {
+	for i := 0; i < len(s); i++ {
+		if s[i] != ' ' && s[i] != '\t' {
+			return s[:i]
+		}
+	}
+	return s
+}
+
+// indentExtra strips common leading whitespace across non-empty lines and
+// indents each non-empty line by n tabs so nested blocks keep relative indent.
+func indentExtra(s string, n int) string {
+	prefix := strings.Repeat("\t", n)
+	lines := strings.Split(strings.Trim(s, "\n"), "\n")
+	common := ""
+	first := true
+	for _, l := range lines {
+		if strings.TrimSpace(l) == "" {
+			continue
+		}
+		ws := leadingWhitespace(l)
+		if first {
+			common = ws
+			first = false
+			continue
+		}
+		limit := len(common)
+		if len(ws) < limit {
+			limit = len(ws)
+		}
+		j := 0
+		for j < limit && common[j] == ws[j] {
+			j++
+		}
+		common = common[:j]
+	}
+	for i, l := range lines {
+		if strings.TrimSpace(l) == "" {
+			lines[i] = ""
+			continue
+		}
+		lines[i] = prefix + strings.TrimPrefix(l, common)
+	}
+	return strings.Join(lines, "\n")
+}
+
+func formatUpstreamTargets(upstream, scheme string) string {
+	fields := strings.Fields(upstream)
+	if scheme == "https" {
+		for i, f := range fields {
+			if !strings.HasPrefix(f, "https://") && !strings.HasPrefix(f, "http://") {
+				fields[i] = "https://" + f
+			}
+		}
+	}
+	return strings.Join(fields, " ")
+}
+
 func render(s *Store) string {
 	var b strings.Builder
 	g := strings.TrimSpace(s.Global)
@@ -285,7 +349,11 @@ func render(s *Store) string {
 		b.WriteString("\n")
 	}
 	for _, e := range s.Entries {
-		if !e.Enabled || len(e.Hosts) == 0 || e.Upstream == "" {
+		if !e.Enabled || len(e.Hosts) == 0 || strings.TrimSpace(e.Upstream) == "" {
+			continue
+		}
+		target := formatUpstreamTargets(e.Upstream, e.Scheme)
+		if target == "" {
 			continue
 		}
 		b.WriteString("\n")
@@ -294,18 +362,32 @@ func render(s *Store) string {
 		}
 		fmt.Fprintf(&b, "\t@%s host %s\n", e.ID, strings.Join(e.Hosts, " "))
 		fmt.Fprintf(&b, "\thandle @%s {\n", e.ID)
-		target := e.Upstream
-		if e.Scheme == "https" {
-			target = "https://" + e.Upstream
-		}
 		fmt.Fprintf(&b, "\t\treverse_proxy %s {\n", target)
 		// Without this, a reload sends a websocket close frame to every
 		// proxied connection and waits for the write. A half-dead client
 		// makes that write block for minutes, and Caddy holds its config
 		// lock the whole time, so /load never answers.
 		b.WriteString("\t\t\tstream_close_delay 1s\n")
-		if e.SkipVerify || e.ReadTimeout != "" || e.WriteTimeout != "" {
+		if e.LBPolicy != "" {
+			fmt.Fprintf(&b, "\t\t\tlb_policy %s\n", e.LBPolicy)
+		}
+		if e.LBTryDuration != "" {
+			fmt.Fprintf(&b, "\t\t\tlb_try_duration %s\n", e.LBTryDuration)
+		}
+		if e.LBTryInterval != "" {
+			fmt.Fprintf(&b, "\t\t\tlb_try_interval %s\n", e.LBTryInterval)
+		}
+		if e.FailDuration != "" {
+			fmt.Fprintf(&b, "\t\t\tfail_duration %s\n", e.FailDuration)
+		}
+		if e.MaxFails > 0 {
+			fmt.Fprintf(&b, "\t\t\tmax_fails %d\n", e.MaxFails)
+		}
+		if e.SkipVerify || e.DialTimeout != "" || e.ReadTimeout != "" || e.WriteTimeout != "" {
 			b.WriteString("\t\t\ttransport http {\n")
+			if e.DialTimeout != "" {
+				fmt.Fprintf(&b, "\t\t\t\tdial_timeout %s\n", e.DialTimeout)
+			}
 			if e.ReadTimeout != "" {
 				fmt.Fprintf(&b, "\t\t\t\tread_timeout %s\n", e.ReadTimeout)
 			}
@@ -319,7 +401,7 @@ func render(s *Store) string {
 		}
 		b.WriteString("\t\t}\n")
 		if strings.TrimSpace(e.Extra) != "" {
-			b.WriteString(indentLines(e.Extra, 2))
+			b.WriteString(indentExtra(e.Extra, 2))
 			b.WriteString("\n")
 		}
 		b.WriteString("\t}\n")
@@ -372,27 +454,88 @@ func cleanBlock(header string, body []string) string {
 	return b.String()
 }
 
+func parseTransportHTTP(body []string, e *Entry) {
+	for _, l := range body {
+		lt := strings.TrimSpace(l)
+		if lt == "" || strings.HasPrefix(lt, "#") {
+			continue
+		}
+		fields := strings.Fields(lt)
+		if len(fields) == 0 {
+			continue
+		}
+		val := ""
+		if len(fields) > 1 {
+			val = strings.Join(fields[1:], " ")
+		}
+		switch fields[0] {
+		case "tls_insecure_skip_verify":
+			e.SkipVerify = true
+		case "dial_timeout":
+			e.DialTimeout = val
+		case "read_timeout":
+			e.ReadTimeout = val
+		case "write_timeout":
+			e.WriteTimeout = val
+		}
+	}
+}
+
 func parseProxyBody(body []string, e *Entry) {
 	for i := 0; i < len(body); i++ {
 		t := strings.TrimSpace(body[i])
+		if t == "" || strings.HasPrefix(t, "#") {
+			continue
+		}
 		if t == "transport http {" || strings.HasPrefix(t, "transport http ") {
 			_, tb, next, err := readBlock(body, i)
 			if err == nil {
-				for _, l := range tb {
-					lt := strings.TrimSpace(l)
-					switch {
-					case lt == "tls_insecure_skip_verify":
-						e.SkipVerify = true
-					case strings.HasPrefix(lt, "read_timeout "):
-						e.ReadTimeout = strings.TrimSpace(strings.TrimPrefix(lt, "read_timeout "))
-					case strings.HasPrefix(lt, "write_timeout "):
-						e.WriteTimeout = strings.TrimSpace(strings.TrimPrefix(lt, "write_timeout "))
-					}
-				}
+				parseTransportHTTP(tb, e)
 				i = next - 1
+			}
+			continue
+		}
+		if strings.HasSuffix(t, "{") {
+			if _, _, next, err := readBlock(body, i); err == nil {
+				i = next - 1
+			}
+			continue
+		}
+		fields := strings.Fields(t)
+		if len(fields) < 2 {
+			continue
+		}
+		val := strings.Join(fields[1:], " ")
+		switch fields[0] {
+		case "lb_policy":
+			e.LBPolicy = val
+		case "lb_try_duration":
+			e.LBTryDuration = val
+		case "lb_try_interval":
+			e.LBTryInterval = val
+		case "fail_duration":
+			e.FailDuration = val
+		case "max_fails":
+			if n, err := strconv.Atoi(fields[1]); err == nil && n > 0 {
+				e.MaxFails = n
 			}
 		}
 	}
+}
+
+func parseReverseProxyTargets(target string, scheme *string) string {
+	fields := strings.Fields(target)
+	for i, f := range fields {
+		switch {
+		case strings.HasPrefix(f, "https://"):
+			*scheme = "https"
+			fields[i] = strings.TrimPrefix(f, "https://")
+		case strings.HasPrefix(f, "http://"):
+			*scheme = "http"
+			fields[i] = strings.TrimPrefix(f, "http://")
+		}
+	}
+	return strings.Join(fields, " ")
 }
 
 func parseHandle(id string, hosts []string, body []string) Entry {
@@ -409,15 +552,20 @@ func parseHandle(id string, hosts []string, body []string) Entry {
 					i = next - 1
 				}
 			}
-			if strings.HasPrefix(target, "https://") {
-				e.Scheme = "https"
-				target = strings.TrimPrefix(target, "https://")
-			} else if strings.HasPrefix(target, "http://") {
-				e.Scheme = "http"
-				target = strings.TrimPrefix(target, "http://")
-			}
-			e.Upstream = target
+			e.Upstream = parseReverseProxyTargets(target, &e.Scheme)
 			continue
+		}
+		if strings.HasSuffix(t, "{") {
+			if header, nb, next, err := readBlock(body, i); err == nil {
+				ws := leadingWhitespace(body[i])
+				dedented := make([]string, len(nb))
+				for idx, line := range nb {
+					dedented[idx] = strings.TrimPrefix(line, ws)
+				}
+				extra = append(extra, cleanBlock(header, dedented))
+				i = next - 1
+				continue
+			}
 		}
 		if t != "" && !strings.HasPrefix(t, "#") {
 			extra = append(extra, strings.TrimLeft(body[i], " \t"))
@@ -458,7 +606,7 @@ func parseSiteBody(body []string, s *Store) {
 		}
 		if strings.HasPrefix(t, "@") && strings.Contains(t, " host ") {
 			fields := strings.Fields(t)
-			if len(fields) >= 4 && fields[1] == "host" {
+			if len(fields) >= 3 && fields[1] == "host" {
 				name := strings.TrimPrefix(fields[0], "@")
 				hosts := fields[2:]
 				if i+1 < len(body) {
@@ -727,21 +875,36 @@ func (p *Panel) saveConfigLocked() error {
 	return p.saveStoreLocked()
 }
 
+func cleanEntry(e *Entry) {
+	e.Hosts = cleanHosts(e.Hosts)
+	if e.Scheme == "" {
+		e.Scheme = "http"
+	}
+	e.Upstream = strings.Join(strings.Fields(e.Upstream), " ")
+	e.DialTimeout = strings.TrimSpace(e.DialTimeout)
+	e.ReadTimeout = strings.TrimSpace(e.ReadTimeout)
+	e.WriteTimeout = strings.TrimSpace(e.WriteTimeout)
+	e.LBPolicy = strings.TrimSpace(e.LBPolicy)
+	e.LBTryDuration = strings.TrimSpace(e.LBTryDuration)
+	e.LBTryInterval = strings.TrimSpace(e.LBTryInterval)
+	e.FailDuration = strings.TrimSpace(e.FailDuration)
+	if e.MaxFails < 0 {
+		e.MaxFails = 0
+	}
+}
+
 func (p *Panel) apiCreateEntry(w http.ResponseWriter, r *http.Request) {
 	var e Entry
 	if err := json.NewDecoder(r.Body).Decode(&e); err != nil {
 		p.writeErr(w, 400, "请求格式错误")
 		return
 	}
-	e.Hosts = cleanHosts(e.Hosts)
+	cleanEntry(&e)
 	if e.Name == "" && len(e.Hosts) > 0 {
 		e.Name = nameFromHost(e.Hosts[0])
 	}
 	if e.ID == "" {
 		e.ID = slug(e.Name)
-	}
-	if e.Scheme == "" {
-		e.Scheme = "http"
 	}
 	if len(e.Hosts) == 0 || e.Upstream == "" {
 		p.writeErr(w, 400, "域名和上游不能为空")
@@ -782,11 +945,8 @@ func (p *Panel) apiUpdateEntry(w http.ResponseWriter, r *http.Request) {
 		p.writeErr(w, 400, "请求格式错误")
 		return
 	}
-	e.Hosts = cleanHosts(e.Hosts)
+	cleanEntry(&e)
 	e.ID = id
-	if e.Scheme == "" {
-		e.Scheme = "http"
-	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	idx := findEntry(p.store.Entries, id)
@@ -845,8 +1005,14 @@ func (p *Panel) apiPreview(w http.ResponseWriter, r *http.Request) {
 	p.writeJSON(w, 200, map[string]string{"caddyfile": text})
 }
 
-// apiCheckUpstream reports whether a TCP connection to the upstream can be
-// established. It is a fast reachability hint, not a full HTTP check.
+type upstreamCheckResult struct {
+	Address string `json:"address"`
+	Ok      bool   `json:"ok"`
+	Error   string `json:"error,omitempty"`
+}
+
+// apiCheckUpstream reports whether TCP connections to all configured upstreams
+// can be established. It is a fast reachability hint, not a full HTTP check.
 func (p *Panel) apiCheckUpstream(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Scheme   string `json:"scheme"`
@@ -856,18 +1022,65 @@ func (p *Panel) apiCheckUpstream(w http.ResponseWriter, r *http.Request) {
 		p.writeErr(w, 400, "请求格式错误")
 		return
 	}
-	addr, err := upstreamAddr(body.Upstream, body.Scheme)
+	addrs, err := upstreamAddrs(body.Upstream, body.Scheme)
 	if err != nil {
 		p.writeJSON(w, 200, map[string]interface{}{"ok": false, "error": err.Error()})
 		return
 	}
-	conn, err := net.DialTimeout("tcp", addr, 2500*time.Millisecond)
-	if err != nil {
-		p.writeJSON(w, 200, map[string]interface{}{"ok": false, "error": err.Error()})
+	results := make([]upstreamCheckResult, len(addrs))
+	var wg sync.WaitGroup
+	for i, addr := range addrs {
+		wg.Add(1)
+		go func(idx int, target string) {
+			defer wg.Done()
+			conn, err := net.DialTimeout("tcp", target, 2500*time.Millisecond)
+			if err != nil {
+				results[idx] = upstreamCheckResult{Address: target, Ok: false, Error: err.Error()}
+				return
+			}
+			conn.Close()
+			results[idx] = upstreamCheckResult{Address: target, Ok: true}
+		}(i, addr)
+	}
+	wg.Wait()
+
+	var errs []string
+	for _, res := range results {
+		if !res.Ok {
+			errs = append(errs, fmt.Sprintf("%s: %s", res.Address, res.Error))
+		}
+	}
+	if len(errs) > 0 {
+		p.writeJSON(w, 200, map[string]interface{}{
+			"ok":        false,
+			"error":     strings.Join(errs, "\n"),
+			"addresses": addrs,
+			"results":   results,
+		})
 		return
 	}
-	conn.Close()
-	p.writeJSON(w, 200, map[string]interface{}{"ok": true, "address": addr})
+	p.writeJSON(w, 200, map[string]interface{}{
+		"ok":        true,
+		"address":   strings.Join(addrs, " "),
+		"addresses": addrs,
+		"results":   results,
+	})
+}
+
+func upstreamAddrs(upstream, scheme string) ([]string, error) {
+	fields := strings.Fields(upstream)
+	if len(fields) == 0 {
+		return nil, errors.New("上游地址为空")
+	}
+	addrs := make([]string, 0, len(fields))
+	for _, f := range fields {
+		addr, err := upstreamAddr(f, scheme)
+		if err != nil {
+			return nil, err
+		}
+		addrs = append(addrs, addr)
+	}
+	return addrs, nil
 }
 
 func upstreamAddr(upstream, scheme string) (string, error) {
