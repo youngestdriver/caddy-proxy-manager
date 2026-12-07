@@ -37,9 +37,12 @@ type Entry struct {
 	Scheme        string   `json:"scheme"`
 	Upstream      string   `json:"upstream"`
 	SkipVerify    bool     `json:"skip_verify"`
-	DialTimeout   string   `json:"dial_timeout,omitempty"`
-	ReadTimeout   string   `json:"read_timeout"`
+	DialTimeout           string   `json:"dial_timeout,omitempty"`
+	ResponseHeaderTimeout string   `json:"response_header_timeout,omitempty"`
+	ReadTimeout           string   `json:"read_timeout"`
 	WriteTimeout  string   `json:"write_timeout"`
+	UpstreamHost  string   `json:"upstream_host,omitempty"`
+	FlushInterval string   `json:"flush_interval,omitempty"`
 	LBPolicy      string   `json:"lb_policy,omitempty"`
 	LBTryDuration string   `json:"lb_try_duration,omitempty"`
 	LBTryInterval string   `json:"lb_try_interval,omitempty"`
@@ -58,10 +61,11 @@ type ApplyResult struct {
 
 type Store struct {
 	Global    string      `json:"global"`
-	SiteHosts string      `json:"site_hosts"`
-	TLSBlock  string      `json:"tls_block"`
-	Suffixes  []string    `json:"suffixes,omitempty"`
-	Entries   []Entry     `json:"entries"`
+	SiteHosts  string      `json:"site_hosts"`
+	TLSBlock   string      `json:"tls_block"`
+	Suffixes   []string    `json:"suffixes,omitempty"`
+	ExtraSites string      `json:"extra_sites,omitempty"`
+	Entries    []Entry     `json:"entries"`
 	Secret    string      `json:"secret"`
 	FileHash  string      `json:"file_hash"`
 	LastApply ApplyResult `json:"last_apply"`
@@ -349,12 +353,17 @@ func render(s *Store) string {
 		b.WriteString("\n")
 	}
 	for _, e := range s.Entries {
-		if !e.Enabled || len(e.Hosts) == 0 || strings.TrimSpace(e.Upstream) == "" {
+		hasUpstream := strings.TrimSpace(e.Upstream) != ""
+		hasExtra := strings.TrimSpace(e.Extra) != ""
+		if !e.Enabled || len(e.Hosts) == 0 || (!hasUpstream && !hasExtra) {
 			continue
 		}
-		target := formatUpstreamTargets(e.Upstream, e.Scheme)
-		if target == "" {
-			continue
+		target := ""
+		if hasUpstream {
+			target = formatUpstreamTargets(e.Upstream, e.Scheme)
+			if target == "" && !hasExtra {
+				continue
+			}
 		}
 		b.WriteString("\n")
 		if e.Name != "" {
@@ -362,51 +371,71 @@ func render(s *Store) string {
 		}
 		fmt.Fprintf(&b, "\t@%s host %s\n", e.ID, strings.Join(e.Hosts, " "))
 		fmt.Fprintf(&b, "\thandle @%s {\n", e.ID)
-		fmt.Fprintf(&b, "\t\treverse_proxy %s {\n", target)
-		// Without this, a reload sends a websocket close frame to every
-		// proxied connection and waits for the write. A half-dead client
-		// makes that write block for minutes, and Caddy holds its config
-		// lock the whole time, so /load never answers.
-		b.WriteString("\t\t\tstream_close_delay 1s\n")
-		if e.LBPolicy != "" {
-			fmt.Fprintf(&b, "\t\t\tlb_policy %s\n", e.LBPolicy)
-		}
-		if e.LBTryDuration != "" {
-			fmt.Fprintf(&b, "\t\t\tlb_try_duration %s\n", e.LBTryDuration)
-		}
-		if e.LBTryInterval != "" {
-			fmt.Fprintf(&b, "\t\t\tlb_try_interval %s\n", e.LBTryInterval)
-		}
-		if e.FailDuration != "" {
-			fmt.Fprintf(&b, "\t\t\tfail_duration %s\n", e.FailDuration)
-		}
-		if e.MaxFails > 0 {
-			fmt.Fprintf(&b, "\t\t\tmax_fails %d\n", e.MaxFails)
-		}
-		if e.SkipVerify || e.DialTimeout != "" || e.ReadTimeout != "" || e.WriteTimeout != "" {
-			b.WriteString("\t\t\ttransport http {\n")
-			if e.DialTimeout != "" {
-				fmt.Fprintf(&b, "\t\t\t\tdial_timeout %s\n", e.DialTimeout)
+		if target != "" {
+			fmt.Fprintf(&b, "\t\treverse_proxy %s {\n", target)
+			// Without this, a reload sends a websocket close frame to every
+			// proxied connection and waits for the write. A half-dead client
+			// makes that write block for minutes, and Caddy holds its config
+			// lock the whole time, so /load never answers.
+			b.WriteString("\t\t\tstream_close_delay 1s\n")
+			if e.FlushInterval != "" {
+				fmt.Fprintf(&b, "\t\t\tflush_interval %s\n", e.FlushInterval)
 			}
-			if e.ReadTimeout != "" {
-				fmt.Fprintf(&b, "\t\t\t\tread_timeout %s\n", e.ReadTimeout)
+			if e.UpstreamHost != "" {
+				fmt.Fprintf(&b, "\t\t\theader_up Host %s\n", e.UpstreamHost)
 			}
-			if e.WriteTimeout != "" {
-				fmt.Fprintf(&b, "\t\t\t\twrite_timeout %s\n", e.WriteTimeout)
+			if e.LBPolicy != "" {
+				fmt.Fprintf(&b, "\t\t\tlb_policy %s\n", e.LBPolicy)
 			}
-			if e.SkipVerify {
-				b.WriteString("\t\t\t\ttls_insecure_skip_verify\n")
+			if e.LBTryDuration != "" {
+				fmt.Fprintf(&b, "\t\t\tlb_try_duration %s\n", e.LBTryDuration)
 			}
-			b.WriteString("\t\t\t}\n")
+			if e.LBTryInterval != "" {
+				fmt.Fprintf(&b, "\t\t\tlb_try_interval %s\n", e.LBTryInterval)
+			}
+			if e.FailDuration != "" {
+				fmt.Fprintf(&b, "\t\t\tfail_duration %s\n", e.FailDuration)
+			}
+			if e.MaxFails > 0 {
+				fmt.Fprintf(&b, "\t\t\tmax_fails %d\n", e.MaxFails)
+			}
+			needTLSServerName := e.Scheme == "https" && e.UpstreamHost != ""
+			if e.SkipVerify || e.DialTimeout != "" || e.ResponseHeaderTimeout != "" || e.ReadTimeout != "" || e.WriteTimeout != "" || needTLSServerName {
+				b.WriteString("\t\t\ttransport http {\n")
+				if e.DialTimeout != "" {
+					fmt.Fprintf(&b, "\t\t\t\tdial_timeout %s\n", e.DialTimeout)
+				}
+				if e.ResponseHeaderTimeout != "" {
+					fmt.Fprintf(&b, "\t\t\t\tresponse_header_timeout %s\n", e.ResponseHeaderTimeout)
+				}
+				if e.ReadTimeout != "" {
+					fmt.Fprintf(&b, "\t\t\t\tread_timeout %s\n", e.ReadTimeout)
+				}
+				if e.WriteTimeout != "" {
+					fmt.Fprintf(&b, "\t\t\t\twrite_timeout %s\n", e.WriteTimeout)
+				}
+				if needTLSServerName {
+					fmt.Fprintf(&b, "\t\t\t\ttls_server_name %s\n", e.UpstreamHost)
+				}
+				if e.SkipVerify {
+					b.WriteString("\t\t\t\ttls_insecure_skip_verify\n")
+				}
+				b.WriteString("\t\t\t}\n")
+			}
+			b.WriteString("\t\t}\n")
 		}
-		b.WriteString("\t\t}\n")
-		if strings.TrimSpace(e.Extra) != "" {
+		if hasExtra {
 			b.WriteString(indentExtra(e.Extra, 2))
 			b.WriteString("\n")
 		}
 		b.WriteString("\t}\n")
 	}
 	b.WriteString("\n\thandle {\n\t\trespond 404\n\t}\n}\n")
+	if strings.TrimSpace(s.ExtraSites) != "" {
+		b.WriteString("\n")
+		b.WriteString(strings.Trim(s.ExtraSites, "\r\n"))
+		b.WriteString("\n")
+	}
 	return b.String()
 }
 
@@ -473,10 +502,16 @@ func parseTransportHTTP(body []string, e *Entry) {
 			e.SkipVerify = true
 		case "dial_timeout":
 			e.DialTimeout = val
+		case "response_header_timeout":
+			e.ResponseHeaderTimeout = val
 		case "read_timeout":
 			e.ReadTimeout = val
 		case "write_timeout":
 			e.WriteTimeout = val
+		case "tls_server_name":
+			if e.UpstreamHost == "" {
+				e.UpstreamHost = val
+			}
 		}
 	}
 }
@@ -507,6 +542,12 @@ func parseProxyBody(body []string, e *Entry) {
 		}
 		val := strings.Join(fields[1:], " ")
 		switch fields[0] {
+		case "flush_interval":
+			e.FlushInterval = val
+		case "header_up":
+			if len(fields) >= 3 && strings.EqualFold(fields[1], "Host") {
+				e.UpstreamHost = strings.Join(fields[2:], " ")
+			}
 		case "lb_policy":
 			e.LBPolicy = val
 		case "lb_try_duration":
@@ -669,6 +710,12 @@ func parseCaddyfile(text string) (*Store, error) {
 	}
 	if len(s.Entries) == 0 {
 		return nil, errors.New("没有解析出任何反代条目")
+	}
+	if i < len(lines) {
+		rest := strings.Trim(strings.Join(lines[i:], "\n"), "\n")
+		if strings.TrimSpace(rest) != "" {
+			s.ExtraSites = rest
+		}
 	}
 	return s, nil
 }
@@ -882,8 +929,11 @@ func cleanEntry(e *Entry) {
 	}
 	e.Upstream = strings.Join(strings.Fields(e.Upstream), " ")
 	e.DialTimeout = strings.TrimSpace(e.DialTimeout)
+	e.ResponseHeaderTimeout = strings.TrimSpace(e.ResponseHeaderTimeout)
 	e.ReadTimeout = strings.TrimSpace(e.ReadTimeout)
 	e.WriteTimeout = strings.TrimSpace(e.WriteTimeout)
+	e.UpstreamHost = strings.TrimSpace(e.UpstreamHost)
+	e.FlushInterval = strings.TrimSpace(e.FlushInterval)
 	e.LBPolicy = strings.TrimSpace(e.LBPolicy)
 	e.LBTryDuration = strings.TrimSpace(e.LBTryDuration)
 	e.LBTryInterval = strings.TrimSpace(e.LBTryInterval)
@@ -906,8 +956,8 @@ func (p *Panel) apiCreateEntry(w http.ResponseWriter, r *http.Request) {
 	if e.ID == "" {
 		e.ID = slug(e.Name)
 	}
-	if len(e.Hosts) == 0 || e.Upstream == "" {
-		p.writeErr(w, 400, "域名和上游不能为空")
+	if len(e.Hosts) == 0 || (e.Upstream == "" && strings.TrimSpace(e.Extra) == "") {
+		p.writeErr(w, 400, "域名和上游/自定义指令不能同时为空")
 		return
 	}
 	p.mu.Lock()
@@ -957,8 +1007,8 @@ func (p *Panel) apiUpdateEntry(w http.ResponseWriter, r *http.Request) {
 	if p.store.Entries[idx].System {
 		e.System = true
 	}
-	if len(e.Hosts) == 0 || e.Upstream == "" {
-		p.writeErr(w, 400, "域名和上游不能为空")
+	if len(e.Hosts) == 0 || (e.Upstream == "" && strings.TrimSpace(e.Extra) == "") {
+		p.writeErr(w, 400, "域名和上游/自定义指令不能同时为空")
 		return
 	}
 	old := p.store.Entries[idx]
@@ -1102,6 +1152,20 @@ func upstreamAddr(upstream, scheme string) (string, error) {
 		return net.JoinHostPort(u, "443"), nil
 	}
 	return net.JoinHostPort(u, "80"), nil
+}
+
+func (p *Panel) apiApply(w http.ResponseWriter, r *http.Request) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if err := p.applyLocked(); err != nil {
+		p.writeErr(w, 400, err.Error())
+		return
+	}
+	p.writeJSON(w, 200, map[string]interface{}{
+		"ok":         true,
+		"entries":    len(p.store.Entries),
+		"last_apply": p.store.LastApply,
+	})
 }
 
 func (p *Panel) apiImport(w http.ResponseWriter, r *http.Request) {
@@ -1291,6 +1355,7 @@ func main() {
 	mux.HandleFunc("GET /api/preview", auth(p.apiPreview))
 	mux.HandleFunc("POST /api/check-upstream", auth(p.apiCheckUpstream))
 	mux.HandleFunc("POST /api/import", auth(p.apiImport))
+	mux.HandleFunc("POST /api/apply", auth(p.apiApply))
 	mux.HandleFunc("PUT /api/settings", auth(p.apiSaveSettings))
 	mux.HandleFunc("POST /api/reorder", auth(p.apiReorder))
 	mux.HandleFunc("GET /api/caddyfile", auth(p.apiDownload))

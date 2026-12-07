@@ -460,9 +460,9 @@ function hostsRows() {
         <div class="chips">${hostChips(e.hosts)}</div>
       </td>
       <td class="col-dest">
-        <div class="dest" title="${esc(e.scheme + '://' + e.upstream)}">
-          <span class="scheme">${esc(e.scheme || 'http')}://</span>${esc(e.upstream)}
-        </div>
+        ${e.upstream
+          ? `<div class="dest" title="${esc(e.scheme + '://' + e.upstream)}"><span class="scheme">${esc(e.scheme || 'http')}://</span>${esc(e.upstream)}</div>`
+          : `<div class="dest" title="纯自定义指令"><span class="scheme">custom</span> ${esc((e.extra || '').split('\n')[0] || 'extra')}</div>`}
       </td>
       <td class="col-tls">${e.skip_verify
         ? '<span class="chip warn">跳过证书校验</span>'
@@ -691,7 +691,8 @@ function openEditor(id) {
   const presetGroup = (S.groupFilter !== '__all' && S.groupFilter !== '__none') ? S.groupFilter : '';
   draft = existing ? JSON.parse(JSON.stringify(existing)) : {
     id: '', name: '', group: presetGroup, hosts: [], scheme: 'http', upstream: '',
-    skip_verify: false, dial_timeout: '', read_timeout: '', write_timeout: '',
+    skip_verify: false, dial_timeout: '', response_header_timeout: '', read_timeout: '', write_timeout: '',
+    upstream_host: '', flush_interval: '',
     lb_policy: '', lb_try_duration: '', lb_try_interval: '', fail_duration: '', max_fails: 0,
     extra: '', enabled: true
   };
@@ -780,8 +781,15 @@ function renderModal() {
           <div class="field"><label class="check"><input type="checkbox" id="f-skip" ${draft.skip_verify ? 'checked' : ''}> 跳过上游 TLS 证书校验</label></div>
           <div class="field row">
             <div><label>连接超时 (dial_timeout)</label><input type="text" id="f-dial" value="${esc(draft.dial_timeout || '')}" placeholder="例如 2s"></div>
+            <div><label>响应头超时 (response_header_timeout)</label><input type="text" id="f-resp-header" value="${esc(draft.response_header_timeout || '')}" placeholder="例如 3s"></div>
+          </div>
+          <div class="field row">
             <div><label>读超时 (read_timeout)</label><input type="text" id="f-read" value="${esc(draft.read_timeout || '')}" placeholder="例如 3600s"></div>
             <div><label>写超时 (write_timeout)</label><input type="text" id="f-write" value="${esc(draft.write_timeout || '')}" placeholder="例如 3600s"></div>
+          </div>
+          <div class="field row">
+            <div><label>上游 Host / TLS SNI (upstream_host)</label><input type="text" id="f-upstream-host" value="${esc(draft.upstream_host || '')}" placeholder="可选，如 app.njtech.qzh.su"></div>
+            <div><label>流式刷新间隔 (flush_interval)</label><input type="text" id="f-flush-interval" value="${esc(draft.flush_interval || '')}" placeholder="可选，如 -1"></div>
           </div>
           <div class="section-label">负载均衡与故障转移</div>
           <div class="field row">
@@ -796,7 +804,7 @@ function renderModal() {
             <div><label>重试总时长 (lb_try_duration)</label><input type="text" id="f-lb-try-duration" value="${esc(draft.lb_try_duration || '')}" placeholder="例如 4s"></div>
             <div><label>重试间隔 (lb_try_interval)</label><input type="text" id="f-lb-try-interval" value="${esc(draft.lb_try_interval || '')}" placeholder="例如 250ms"></div>
           </div>
-          <div class="hint" style="margin:-6px 0 14px">主备容灾推荐：lb_policy 选 first，配合 fail_duration (10s)、max_fails (1)、lb_try_duration (4s)、lb_try_interval (250ms) 与 dial_timeout (2s)。</div>
+          <div class="hint" style="margin:-6px 0 14px">主备容灾推荐：lb_policy 选 first，配合 fail_duration (10s)、max_fails (1)、lb_try_duration (4s)、lb_try_interval (250ms)、dial_timeout (2s) 与 response_header_timeout (3s)。</div>
         </div>
 
         <div id="pane-advanced" style="display:${activeTab === 'advanced' ? 'block' : 'none'}">
@@ -880,8 +888,11 @@ function collectDraft() {
   draft.upstream = document.getElementById('f-upstream').value.trim().replace(/\s+/g, ' ');
   draft.skip_verify = document.getElementById('f-skip').checked;
   draft.dial_timeout = document.getElementById('f-dial').value.trim();
+  draft.response_header_timeout = document.getElementById('f-resp-header').value.trim();
   draft.read_timeout = document.getElementById('f-read').value.trim();
   draft.write_timeout = document.getElementById('f-write').value.trim();
+  draft.upstream_host = document.getElementById('f-upstream-host').value.trim();
+  draft.flush_interval = document.getElementById('f-flush-interval').value.trim();
   draft.lb_policy = document.getElementById('f-lb-policy').value.trim();
   draft.fail_duration = document.getElementById('f-fail-duration').value.trim();
   const maxFailsRaw = document.getElementById('f-max-fails').value.trim();
@@ -901,20 +912,22 @@ function closeEditor() {
 async function saveDraft() {
   collectDraft();
   if (!draft.hosts.length) { toast('至少填一个域名', 'err'); activeTab = 'details'; renderModal(); return; }
-  if (!draft.upstream) { toast('上游地址不能为空', 'err'); activeTab = 'forward'; renderModal(); return; }
+  if (!draft.upstream && !draft.extra.trim()) { toast('上游地址和自定义指令不能同时为空', 'err'); activeTab = 'forward'; renderModal(); return; }
   const btn = document.getElementById('btn-save');
   const idleText = btn.textContent;
   btn.disabled = true;
-  btn.textContent = '检测上游…';
   let chk = null;
-  try {
-    chk = await api('/api/check-upstream', 'POST', { scheme: draft.scheme, upstream: draft.upstream });
-  } catch (e) { /* check is best-effort */ }
-  if (chk && !chk.ok) {
-    btn.disabled = false;
-    btn.textContent = idleText;
-    if (!confirm(`上游 ${draft.upstream} 连不上：\n${chk.error}\n\n仍要保存并应用吗？`)) return;
-    btn.disabled = true;
+  if (draft.upstream) {
+    btn.textContent = '检测上游…';
+    try {
+      chk = await api('/api/check-upstream', 'POST', { scheme: draft.scheme, upstream: draft.upstream });
+    } catch (e) { /* check is best-effort */ }
+    if (chk && !chk.ok) {
+      btn.disabled = false;
+      btn.textContent = idleText;
+      if (!confirm(`上游 ${draft.upstream} 连不上：\n${chk.error}\n\n仍要保存并应用吗？`)) return;
+      btn.disabled = true;
+    }
   }
   btn.textContent = '应用中…';
   let secs = 0;
